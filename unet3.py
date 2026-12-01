@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 class FaultUNet(nn.Module):
     def __init__(self):
@@ -150,6 +151,15 @@ class FaultUNet(nn.Module):
 
 
     def forward(self,x):
+        if x.ndim != 5 or x.shape[1] != 1 or any(size == 0 for size in x.shape[2:]):
+            raise ValueError("Expected a nonempty tensor with shape (N, 1, D, H, W)")
+        original_shape = x.shape[2:]
+        # Three pooling stages require multiples of eight. Padding only on the
+        # high side keeps existing, divisible-by-eight inputs unchanged.
+        padding = tuple(value for size in reversed(original_shape) for value in (0, -size % 8))
+        if any(padding):
+            x = F.pad(x, padding)
+
         x = self.conv1(x)
         x = self.relu(x)
 
@@ -201,7 +211,7 @@ class FaultUNet(nn.Module):
         x = self.conv15(conv7)
         output = self.sigmoid(x)
 
-        return output
+        return output[..., :original_shape[0], :original_shape[1], :original_shape[2]]
 
 
 

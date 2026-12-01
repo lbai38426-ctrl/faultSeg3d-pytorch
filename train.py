@@ -1,6 +1,8 @@
 import os
 import csv
 import random
+import argparse
+from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
@@ -44,11 +46,27 @@ def compute_scores(tp, fp, fn, tn):
     return accuracy, dice, iou, precision, recall
 
 
-def main():
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Train FaultSeg3D on synthetic volumes")
+    parser.add_argument("--data-root", type=Path, default=Path("data"))
+    parser.add_argument("--run-dir", type=Path, default=Path("check1/pytorch_baseline"))
+    parser.add_argument("--batch-size", type=int, default=1, help="Original volumes per batch (each yields two augmented samples)")
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--learning-rate", type=float, default=0.0001)
+    args = parser.parse_args(argv)
+    if args.batch_size <= 0 or args.epochs <= 0 or not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
+        parser.error("batch size, epochs and learning rate must be positive and finite")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     set_seed()
 
-    epochs = 100
-    learning_rate = 0.0001
+    epochs = args.epochs
+    learning_rate = args.learning_rate
+    print("Data:", args.data_root.resolve())
+    print("Run directory:", args.run_dir.resolve())
 
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
@@ -58,14 +76,14 @@ def main():
 
     # 1. Initialize the training dataset
     dataset = FaultDataset(
-        seis_dir="./data/train/seis",
-        fault_dir="./data/train/fault",
+        seis_dir=args.data_root / "train/seis",
+        fault_dir=args.data_root / "train/fault",
         data_IDs=range(200)
     )
 
     loader = DataLoader(
         dataset,
-        batch_size=1,
+        batch_size=args.batch_size,
         shuffle=True,
         num_workers=0,
         collate_fn=collate_faultseg
@@ -73,14 +91,14 @@ def main():
 
     # 2. Initialize the validation dataset
     valid_dataset = FaultDataset(
-        seis_dir="./data/validation/seis",
-        fault_dir="./data/validation/fault",
+        seis_dir=args.data_root / "validation/seis",
+        fault_dir=args.data_root / "validation/fault",
         data_IDs=range(20)
     )
 
     valid_loader = DataLoader(
         valid_dataset,
-        batch_size=1,
+        batch_size=args.batch_size,
         shuffle=True,
         num_workers=0,
         collate_fn=collate_faultseg
@@ -102,7 +120,7 @@ def main():
     print("验证批次数：", len(valid_loader))
 
     # 4. Create a separate experiment directory
-    save_dir = "check1/pytorch_baseline"
+    save_dir = args.run_dir
     os.makedirs(save_dir, exist_ok=False)
 
     log_path = os.path.join(save_dir, "training_log.csv")
@@ -129,6 +147,7 @@ def main():
         model.train()
 
         running_loss = 0.0
+        train_voxels = 0
         train_tp = train_fp = train_fn = train_tn = 0
 
         for batch_index, (X, Y) in enumerate(loader):
@@ -143,7 +162,8 @@ def main():
             loss.backward()
             optimizer.step()
 
-            running_loss += loss.item()
+            running_loss += loss.item() * Y.numel()
+            train_voxels += Y.numel()
 
             with torch.no_grad():
                 tp, fp, fn, tn = calculate_metrics(
@@ -165,7 +185,7 @@ def main():
                 )
             )
 
-        train_loss = running_loss / len(loader)
+        train_loss = running_loss / train_voxels
 
         train_acc, train_dice, train_iou, train_precision, train_recall = (
             compute_scores(
@@ -177,6 +197,7 @@ def main():
         model.eval()
 
         val_running_loss = 0.0
+        val_voxels = 0
         val_tp = val_fp = val_fn = val_tn = 0
 
         with torch.no_grad():
@@ -187,7 +208,8 @@ def main():
                 prediction = model(X)
                 loss = criterion(prediction, Y)
 
-                val_running_loss += loss.item()
+                val_running_loss += loss.item() * Y.numel()
+                val_voxels += Y.numel()
 
                 tp, fp, fn, tn = calculate_metrics(
                     prediction, Y
@@ -198,7 +220,7 @@ def main():
                 val_fn += fn
                 val_tn += tn
 
-        val_loss = val_running_loss / len(valid_loader)
+        val_loss = val_running_loss / val_voxels
 
         val_acc, val_dice, val_iou, val_precision, val_recall = (
             compute_scores(
@@ -282,6 +304,9 @@ def main():
     print("最终模型：", final_path)
     print("最佳模型：", os.path.join(save_dir, "best.pth"))
     print("训练日志：", log_path)
+    script_root = Path(__file__).resolve().parent
+    print(f'Predict this run: python "{script_root / "predict.py"}" --checkpoint "{(save_dir / "best.pth").resolve()}"')
+    print(f'Plot this run: python "{script_root / "plot_metrics.py"}" --log "{Path(log_path).resolve()}" --output "{(save_dir / "training_curves.png").resolve()}"')
 
 
 if __name__ == "__main__":

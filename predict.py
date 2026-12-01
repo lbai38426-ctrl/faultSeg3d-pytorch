@@ -1,97 +1,72 @@
-
+import argparse
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
+
+from inference import predict_volume
 from unet3 import FaultUNet
+from utils import standardize_volume
 
 
 ROOT = Path(__file__).resolve().parent
 
-DATA_PATH = ROOT.parent / "F3.npy"
-MODEL_PATH = ROOT / "check1/pytorch_baseline/best.pth"
-SAVE_DIR = ROOT / "results/F3"
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Predict fault probabilities in a 3D .npy volume")
+    parser.add_argument("--input", type=Path, default=ROOT.parent / "F3.npy")
+    parser.add_argument("--checkpoint", type=Path, default=ROOT / "check1/pytorch_baseline/best.pth")
+    parser.add_argument("--output", type=Path, default=ROOT / "results/F3/F3_fault.npy")
+    parser.add_argument("--device", default="auto", help="auto, cpu, cuda:0, ...")
+    parser.add_argument("--patch-size", type=int, default=128, help="Cubic window size in model axes")
+    parser.add_argument("--overlap", type=int, default=32, help="Overlap in voxels between windows")
+    parser.add_argument("--whole-volume", action="store_true", help="Use the original, memory-intensive inference path")
+    args = parser.parse_args(argv)
+    if args.patch_size <= 0 or not 0 <= args.overlap < args.patch_size:
+        parser.error("require --patch-size > 0 and 0 <= --overlap < --patch-size")
+    return args
 
 
-def main():
+def main(argv=None):
+    args = parse_args(argv)
+    start = time.perf_counter()
+    if args.device == "auto":
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
+    print("Device:", device)
+    print("Input:", args.input.resolve())
+    print("Checkpoint:", args.checkpoint.resolve())
+    if device.type == "cuda":
+        print("GPU:", torch.cuda.get_device_name(device))
+        torch.cuda.reset_peak_memory_stats(device)
 
-    start = time.time()
-
-    # 1. Initialize the device
-    device = torch.device("cuda:0")
-
-    print("GPU:", torch.cuda.get_device_name(0))
-
-    SAVE_DIR.mkdir(parents=True, exist_ok=True)
-
-    # 2. Load the F3 seismic data
-    gx = np.load(DATA_PATH).astype(np.float32)
-
-    print("原始地震体尺寸:", gx.shape)
-
-    assert gx.shape == (512, 384, 128)
-    assert np.isfinite(gx).all()
-
-    # 3. Apply z-score normalization
-    gm = gx.mean()
-    gs = gx.std()
-
-    assert gs > 0
-
-    gx = (gx - gm) / gs
-
-    # 4. Reorder the axes to match the original training convention
+    gx = standardize_volume(np.load(args.input, allow_pickle=False), str(args.input))
+    original_shape = gx.shape
+    # Use the same axis convention and whole-volume statistics as the baseline.
     gx = np.transpose(gx, (2, 1, 0))
-
-    X = torch.from_numpy(gx.copy())
-    X = X.unsqueeze(0).unsqueeze(0)
-    X = X.to(device)
-
-    print("网络输入尺寸:", X.shape)
-
-    # 5. Load the best checkpoint
     model = FaultUNet().to(device)
-
-    model.load_state_dict(
-        torch.load(MODEL_PATH, map_location=device,
-                   weights_only=True)
-    )
-
+    model.load_state_dict(torch.load(args.checkpoint, map_location="cpu", weights_only=True))
     model.eval()
+    prediction = predict_volume(
+        model, gx, device,
+        patch_size=None if args.whole_volume else args.patch_size,
+        overlap=args.overlap,
+    )
+    fp = np.ascontiguousarray(prediction.transpose(2, 1, 0), dtype=np.float32)
+    if fp.shape != original_shape or not np.isfinite(fp).all():
+        raise ValueError("Prediction must be finite and match the original volume shape")
 
-    print("最佳模型加载成功")
-
-    # 6. Predict faults in the 3D volume
-    with torch.inference_mode():
-
-        prediction = model(X)
-
-    print("网络输出尺寸:", prediction.shape)
-
-    # 7. Restore the original axis order
-    fp = prediction[0, 0].cpu().numpy()
-    fp = np.transpose(fp, (2, 1, 0))
-    fp = np.ascontiguousarray(fp, dtype=np.float32)
-
-    assert fp.shape == (512, 384, 128)
-    assert np.isfinite(fp).all()
-
-    # 8. Save the fault probability volume
-    save_path = SAVE_DIR / "F3_fault.npy"
-    np.save(save_path, fp)
-
-    print("最终概率体尺寸:", fp.shape)
-    print("最小概率:", fp.min())
-    print("最大概率:", fp.max())
-    print("平均概率:", fp.mean())
-    print("预测断层体素比例:", (fp >= 0.5).mean())
-
-    print("峰值显存(GB):",
-          torch.cuda.max_memory_allocated() / 1024**3)
-
-    print("推理耗时(s):", time.time() - start)
-    print("结果保存至:", save_path)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    np.save(args.output, fp)
+    print("Probability volume shape:", fp.shape)
+    print("Probability min/max/mean:", fp.min(), fp.max(), fp.mean())
+    print("Fraction of voxels >= 0.5:", (fp >= 0.5).mean())
+    if device.type == "cuda":
+        print("Peak allocated GPU memory (GiB):", torch.cuda.max_memory_allocated(device) / 1024**3)
+    print("Elapsed time (s):", time.perf_counter() - start)
+    print("Saved:", args.output.resolve())
 
 
 if __name__ == "__main__":

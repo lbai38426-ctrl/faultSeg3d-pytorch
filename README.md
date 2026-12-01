@@ -7,19 +7,21 @@ This personal port of FaultSeg3D adapts Xinming Wu's original Keras implementati
 - [`unet3.py`](unet3.py) ports the 3D U-Net encoder, decoder, and skip connections to PyTorch. The model accepts single-channel volumes in `(N, C, D, H, W)` format and returns voxelwise fault probabilities.
 - [`utils.py`](utils.py) reads paired seismic volumes and fault labels, standardizes amplitudes, reorders the axes, and returns the original and flipped versions of each sample. Training and validation use the same loading pipeline.
 - [`train.py`](train.py) trains with Adam and binary cross-entropy, logs metrics for both splits, and saves per-epoch checkpoints, the checkpoint with the highest validation Dice, and the final checkpoint.
-- [`predict.py`](predict.py) runs inference on a Netherlands offshore F3 seismic subvolume, restores the original axis order, and saves the probability volume as a NumPy array.
+- [`predict.py`](predict.py) runs overlapping-window inference on a 3D seismic volume, restores the original axis order, and saves the probability volume as a NumPy array. The original whole-volume mode is available with `--whole-volume`.
 - [`visualize.py`](visualize.py) uses the third-party CIGVis library to display the seismic volume and the fault probability overlay in linked browser views. [CIGVis](https://github.com/JintaoLee-Roger/cigvis)
 - [`plot_metrics.py`](plot_metrics.py) plots training and validation curves from the included CSV.
 
 ## Environment
 
-Install the PyTorch build that matches your Python and CUDA environment. The F3 inference script uses `cuda:0` and requires a CUDA-capable NVIDIA GPU. The training script falls back to CPU when CUDA is unavailable. [PyTorch installation guide](https://pytorch.org/get-started/locally/)
+Install the PyTorch build that matches your Python and CUDA environment. Training and inference automatically use CUDA when available and otherwise fall back to CPU. Inference also accepts `--device cpu` or `--device cuda:0`; CPU inference on large volumes can be slow. [PyTorch installation guide](https://pytorch.org/get-started/locally/)
 
 NumPy is used for training and inference. Matplotlib is used for plotting and CIGVis for 3D visualization.
 
 ```bash
-python -m pip install numpy matplotlib cigvis
+python -m pip install numpy matplotlib "cigvis[viser]==0.3.2"
 ```
+
+The `viser` extra is required by the browser visualization backend; installing only `cigvis` does not install it.
 
 ## Retraining
 
@@ -44,6 +46,17 @@ python ../faultSeg3d-pytorch/train.py
 
 The defaults are 100 epochs and a learning rate of `1e-4`. The output directory contains `training_log.csv` with per-epoch metrics, `best.pth` for the highest validation Dice, and `fseg.pth` for the final epoch.
 
+Alternatively, select the data and a new output directory explicitly, then pass that run's checkpoint and log to the other scripts:
+
+```bash
+python train.py --data-root /path/to/data --run-dir runs/my-run --batch-size 1
+python predict.py --checkpoint runs/my-run/best.pth --input /path/to/F3.npy --output runs/my-run/F3_fault.npy
+python plot_metrics.py --log runs/my-run/training_log.csv --output runs/my-run/training_curves.png
+python visualize.py --input /path/to/F3.npy --prediction runs/my-run/F3_fault.npy
+```
+
+`--batch-size` counts original volumes; each produces an original and flipped sample, so the model receives twice that many samples. An existing run directory is rejected to protect previous results. Training also accepts `--epochs` and `--learning-rate`. Input volumes must be finite and have positive standard deviation; labels must be finite values in `[0, 1]`. Invalid training files report their path.
+
 ## Training results
 
 The [training log](check1/pytorch_baseline/training_log.csv) records the results of this PyTorch run. Epoch 100 had the highest validation Dice. The scores below are voxelwise metrics on the synthetic validation split at a probability threshold of `0.5`.
@@ -59,9 +72,24 @@ Run `python plot_metrics.py` from the repository root to regenerate the figure f
 
 ## F3 field-data example
 
-1. Use the **F3 and Kerry3D** download link in FaultSSL's Quick start to obtain `F3.npy`. Place it **one directory above the repository root**. The inference script expects an array of shape `(512, 384, 128)`. [FaultSSL data download](https://github.com/douyimin/FaultSSL#quick-start)
+1. Use the **F3 and Kerry3D** download link in FaultSSL's Quick start to obtain `F3.npy`. Place it **one directory above the repository root**. This example uses shape `(512, 384, 128)`; other nonempty 3D shapes are also accepted. [FaultSSL data download](https://github.com/douyimin/FaultSSL#quick-start)
 2. From the repository root, run `python predict.py`. It loads the included `best.pth` and writes `results/F3/F3_fault.npy`.
 3. Run `python visualize.py` and open the local browser views on ports `8080` and `8081`. The visualization hides fault probabilities below `0.5`. The saved volume retains the continuous probabilities.
+
+The default inference uses `--patch-size 128 --overlap 32`, Gaussian blending, and CPU accumulation so GPU memory scales with the patch size. The entire input is standardized once, before splitting into windows. Each model input is zero-padded on its high sides to multiples of eight when necessary, then cropped back to its original shape. This preserves the existing behavior for inputs already divisible by eight and keeps the bundled weights compatible.
+
+Window boundaries change the model's context, so sliding-window predictions are not identical to the original whole-volume results. The existing F3 figure was produced with the original whole-volume path. Use `python predict.py --whole-volume` to retain that path on a GPU with sufficient memory; it can require well over 16 GiB including intermediates and convolution workspaces. The model architecture, training loss, and included checkpoints have not been retrained for these fixes.
+
+The viewer accepts `--ports 8080 8081`, `--position 12 9 102`, and `--threshold 0.5`. Default slice positions are clipped for smaller volumes. Run any script with `--help` for its path and configuration options.
+
+## Regression tests
+
+```bash
+python -m pip install pytest
+python -m pytest -q
+```
+
+The tests use generated data and small CPU models to check sample preservation, invalid inputs, padding/cropping, window coverage and blending, axis order, custom run paths, partial-batch loss weighting, and visualization setup. They do not measure full F3 accuracy or CUDA performance. CI also checks that the documented CIGVis extra exposes the browser backend.
 
 The Netherlands offshore F3 seismic input comes from the test-data download shared by the FaultSSL team. Thanks to Yimin Dou, Kewen Li, Minghui Dong, and Yuan Xiao, the authors of FaultSSL, for making the test input available. The model in this repository generates the displayed predictions. [FaultSSL repository](https://github.com/douyimin/FaultSSL) · [FaultSSL paper](https://doi.org/10.1190/geo2023-0550.1)
 
